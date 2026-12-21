@@ -17,34 +17,60 @@ We also discuss how to handle the case where `StakeRegistry` is redeployed as we
 
 ## Motivation
 
-The dependency and immutability structure of Swarm's smart contracts is such that any redeployment of any of the contracts requires a new `Redistribution` contract that points to it. When the new `Redistribution` contract is deployed and activated, revenue is redirected, and nodes must connect to the new contract in order to continue earning. If there is a delay between when revenue is redirected and when nodes transition to the new contract (in either order), those nodes cannot earn during the transition period. In the past, earnings downtime of up to six days has been observed due to contract transitions.
+When a new `Redistribution` contract is deployed, several things must happen before the system can be considered fully transitioned onto the new contract:
 
-Disruptions to operator incentives make it more costly to be an operator and could affect service quality, especially during the transition period. Such disruptions are to be avoided where possible. Therefore, we should aim for the gap between revenue redirection and client transition to be as short as possible.
+* The new contract must be *activated*, that is, put into unpaused state, authorised as Redistributor on the `Postage` contract, and authorised as Price Updater on the `PriceOracle` contract.
+* The old contract must be deactivated, i.e. either paused or with revoked authorisations (ideally both).
+* All participating nodes must be connected to the new contract.
+
+If a nontrivial amount of time elapses between any of these state transitions, the system can suffer from race conditions or earnings downtime:
+
+* **Claim race condition and supply undercounting.** If the new contract is activated before the old contract is deactivated, either one may claim from the same revenue stream each round. The winner is whichever contract lands a `claim()` transaction first, leaving nothing for participants on the other Redistributor. Participants in the losing Redistributor are not counted towards reveal count for the purposes of updating the storage price, which therefore underestimates the supply and mark up prices unnecessarily.
+
+  This issue is particularly dangerous when no honest nodes have yet connected to the new contract. In such conditions, there is little to prevent an attacker becoming the only participant in the new contract and capturing revenue by beating the old Redistributor to the claim.
+
+* **Earnings downtime.** If the old contract is deactivated before the new contract is activated and all nodes have connected to the new one, OR if nodes connect to the new contract before it is activated, some or all nodes suffer earnings downtime. These disruptions make it more costly to be an operator and could affect service quality, especially during the transition period.
+
+  In the past, earnings downtime of up to six days has been observed due to contract transitions.
+
+The dependency and immutability structure of Swarm's smart contracts is such that any redeployment of any of the contracts requires a new `Redistribution` contract that points to it. These risks therefore arise in every contract redeployment.
+
+The Swarm maintainers should mitigate these risks by trying to minimise the time between activation of the new `Redistribution` contract, deactivation of the old one, and transition of participating nodes from the old to the new contract.
 
 ## Specification
 
+### Coordination
+
 When Swarm is to undergo a protocol upgrade that necessitates the deployment of a new `Redistribution` contract (and optionally, a new `StakeRegistry` contract), the admin coordinating the upgrade announces a timestamp, the *cutover timestamp*, at which the chain protocol transition is to take place.
 
-The announcement MUST take place significantly in advance of the timestamp being announced, and may coincide with the release of new client versions. The interval between the announcement time and the timestamp being annouced is called the *lead time.* The lead time MUST be long enough for operators to make appropriate preparations (see [Client](#Client)). The lead time MAY depend on the urgency of the change. As a starting point, we suggest:
+The announcement MUST take place significantly in advance of the announced timestamp, and may coincide with the release of new client versions. The interval between the announcement time and the announced timestamp is called the *lead time.* The lead time MUST be long enough for operators to make appropriate preparations (see [Client](#Client)). The lead time MAY depend on the urgency of the change. As a starting point, we suggest:
 
 * 30 days (routine upgrades)
 * 7 days (security-critical upgrades)
 
 The admin commits to deploy the new contracts sufficiently far in advance of the cutover timestamp for deployment validation and integration of the new addresses into client default configurations. The new contracts MUST land before the release of new client versions, which in turn MUST occur with enough time for operators to upgrade before the cutover timestamp. If, for whatever reason, there seems to be a significant risk that this will fail, the cutover SHOULD be rescheduled.
 
+### Deployment
+
+The `Redistribution` contract MUST be deployed in paused state with no authorisations, i.e. in deactivated state.
+
+### Transition
+
 The admin commits to broadcasting a *cutover transaction* at the cutover timestamp. The cutover transaction is a single transaction that executes the following steps:
 
 1. Pause the old `Redistribution` contract.
 2. Revoke the `REDISTRIBUTOR_ROLE` of the old `Redistribution` contract on the other three contracts.
-3. Grant `REDISTRIBUTOR_ROLE` of the new `Redistribution` contract on the other three contracts.
+3. Unpause the new `Redistribution` contract.
+4. Grant `REDISTRIBUTOR_ROLE` of the new `Redistribution` contract on the other three contracts.
 
 If the `StakeRegistry` is also being redeployed, it executes the following steps:
 
 1. Pause the old `Redistribution` and `StakeRegistry` contracts.
 2. Revoke the `REDISTRIBUTOR_ROLE` of the old `Redistribution` contract on `Postage` and `PriceOracle` contracts.
-3. Grant `REDISTRIBUTOR_ROLE` of the new `Redistribution` contract on `Postage`, `PriceOracle`, and the new `StakeRegistry` contract.
+3. Unpause the new `Redistribution` and `StakeRegistry` contracts.
+4. Grant `REDISTRIBUTOR_ROLE` of the new `Redistribution` contract on `Postage`, `PriceOracle`, and the new `StakeRegistry` contract.
 
-The cutover transaction MUST be broadcast with adequate gas bid to ensure a low risk of a long delay between transmission and execution.
+The cutover transaction SHOULD be broadcast with adequate gas bid to ensure a low risk of a long delay between transmission and execution.
 
 Client behaviour depends on the extent to which the protocol transition is integrated into the software:
 
@@ -53,7 +79,7 @@ Client behaviour depends on the extent to which the protocol transition is integ
 
 In summary, the following steps are completed *in order*:
 
-1. Deploy new `Redistribution` contract and validate deployment.
+1. Deploy new `Redistribution` contract in deactivated state and validate deployment.
 2. Integrate new deployment ABI to client configurations.
 3. Release new client and announce cutover timestamp. Urge operators to upgrade clients.
 4. (At cutover timestamp.) Broadcast cutover transaction.
